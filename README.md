@@ -1,15 +1,29 @@
 # Order Matching Engine
 
-C++17, one instrument per book, one writer per engine. The core owns price-time matching. A separate event layer produces synchronous execution reports. Python historical reconstruction maintains independent state.
+A C++17 limit order book with price-time matching, deterministic execution reports and Python bindings. Each engine handles one instrument on a single writer thread. The Python replay module reconstructs historical books separately from simulated orders.
+
+[Build](#build-and-verify) · [Order semantics](#api-and-order-semantics) · [Architecture](#storage-and-concurrency) · [Benchmarks](#benchmark) · [Python and replay](#python-and-historical-replay)
+
+- Submit market and limit orders with GTC, IOC, FOK or post-only instructions.
+- Cancel by ID, modify remaining size, replace orders and configure self-trade prevention.
+- Inspect Level 2 snapshots or consume sequenced reports through the SPSC writer.
+- Replay CSV and Parquet feeds with nanosecond timestamps and sequence-gap detection.
 
 ## Build and verify
 
 Use CMake 3.18+, a C++17 compiler with PMR, and threads. CMake fetches GoogleTest 1.14.0. For offline builds pass `-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=/absolute/path/to/googletest`. Disable tests with `-DBUILD_TESTING=OFF`.
 
 ```bash
+git clone https://github.com/JAYASIMHAREDDYK/Order-matching-engine.git
+cd Order-matching-engine
 cmake -S . -B out/release -DCMAKE_BUILD_TYPE=Release
 cmake --build out/release -j
-ctest --test-dir out/release --output-on-failure
+(cd out/release && ctest --output-on-failure)
+```
+
+### Sanitizers
+
+```bash
 
 # Separate sanitizer builds on Linux
 for mode in address,undefined thread; do
@@ -25,15 +39,31 @@ Local verification used GCC 15.2 with -O1 -g, instrumented engine and test sourc
 
 ## API and order semantics
 
+Save this example as `demo.cpp`. A buy fills five units at the resting sell price, leaving two units on the ask.
+
 ```cpp
 #include "matching_engine.hpp"
+#include <iostream>
 
-BookPool memory(8 * 1024 * 1024);
-MatchingEngine engine(STP::RejectIncoming, &memory.pool, 256);
-engine.book.order_index.reserve(10000);
-engine.submit({1, 101, 7, Side::SELL, OrderType::LIMIT});
-auto reports = engine.submit({2, 101, 5, Side::BUY, OrderType::LIMIT, TIF::FOK});
-auto asks = engine.book.depth(Side::SELL, 10);
+int main() {
+    BookPool memory(8 * 1024 * 1024);
+    MatchingEngine engine(STP::RejectIncoming, &memory.pool, 256);
+    engine.book.order_index.reserve(10000);
+    engine.submit({1, 101, 7, Side::SELL, OrderType::LIMIT});
+    const auto& reports = engine.submit({2, 101, 5, Side::BUY, OrderType::LIMIT, TIF::FOK});
+
+    for (const auto& report : reports) {
+        if (report.kind == Kind::Trade)
+            std::cout << "Filled " << report.quantity << " at " << report.trade.price << '\n';
+    }
+    for (auto [price, size] : engine.book.depth(Side::SELL, 1))
+        std::cout << "Ask " << size << " at " << price << '\n';
+}
+```
+
+```bash
+g++ -std=c++17 -Iinclude demo.cpp src/matching_engine.cpp -o demo
+./demo
 ```
 
 - Orders use unsigned 64-bit IDs including zero. Only live IDs must be unique. Quantities are positive signed 64-bit integer units. Limit prices range from 1 to INT64_MAX − 1 ticks. Empty bid and ask sentinels are 0 and INT64_MAX. Interpret spread only with both sides populated.
@@ -66,6 +96,24 @@ The byte cap covers book storage only. Trade plans, event vectors, snapshots, Py
 
 ## Benchmark
 
+One run on an Intel Core i5-12450H used 1,024 resting orders, 100 warm-up batches and 1,000 measured batches of 32 orders. Latency columns show percentiles of **batch means** in nanoseconds per order. A dash indicates a feature absent from the baseline.
+
+| Workload | Original p50 | Current p50 | Current p99 | Current M orders/s |
+|---|---:|---:|---:|---:|
+| Direct with reports | — | 54.81 | 63.53 | 18.18 |
+| SPSC with reports | — | 150.91 | 170.06 | 6.64 |
+| Insert | 59.69 | 59.38 | 66.53 | 16.73 |
+| Cancel | 53.75 | 46.56 | 57.84 | 20.64 |
+| Modify | — | 15.47 | 23.38 | 61.89 |
+| Single level | 21.03 | 29.19 | 33.59 | 34.22 |
+| Four levels | 153.38 | 178.59 | 243.78 | 5.60 |
+| Market | 39.25 | 45.25 | 52.03 | 21.71 |
+| Mixed | 57.97 | 64.28 | 80.28 | 15.39 |
+
+### Reproduce the comparison
+
+Install the [Python plotting dependencies](#python-and-historical-replay) first. The commands below overwrite the result files. Adjust CPUs 2 and 4 to match your Linux affinity mask.
+
 ```bash
 out/release/benchmark 1024 32 1000 42 50 100 2 4 > results/current.csv
 # Build the original matcher with today's common harness
@@ -87,50 +135,13 @@ Each steady_clock sample times a batch divided by order count. Nearest-rank perc
 
 ![Measured latency](results/latency.png)
 
-One pinned run on the i5-12450H measured median cancellation at 53.75 → 46.56 ns/order. Single-level matching rose from 21.03 to 29.19 and four-level matching from 153.38 to 178.59 ns/order. Validation, staging and order size add work. Direct event processing measured 54.81 ns/order versus 150.91 through the queue. These runs cannot isolate individual causes. Batch averaging hides individual stalls, 1,000 samples give sparse tails, and frequency changes, cache state and scheduling affect comparisons. Repeat before drawing deployment conclusions.
+Cancellation was faster in this run. Single-level and multi-level matching were slower. Validation, staging and order size add work. Direct event processing measured 54.81 ns/order versus 150.91 through the queue. These runs cannot isolate individual causes. Batch averaging hides individual stalls, 1,000 samples give sparse tails, and frequency changes, cache state and scheduling affect comparisons. Repeat before drawing deployment conclusions.
 
 The benchmark counts scalar and (on Linux) aligned C++ new calls on participating threads. Cold default insertion recorded four, while every measured warmed scenario recorded zero. Pool suballocations, direct malloc, setup and Python allocations are outside that metric. No universal zero-allocation guarantee or measured cache-miss claim follows.
 
 ## Python and historical replay
 
-<<<<<<< HEAD
-99.99% of iterations complete within a single histogram bucket (< 34 µs). The rare outliers in the tail are OS scheduling jitter, not matching-engine latency.
-
-### Methodology
-
-- **Anti-DCE**: An `std::atomic<int64_t>` sink accumulates `trades.size()` after every call and is printed at exit, preventing the compiler from optimising the matching loop away.
-- **Varied inputs**: Each iteration uses a unique, pre-generated `(book state, incoming order)` tuple with randomised price levels, quantities, and sides (deterministic seed for reproducibility).
-- **Clock**: `std::chrono::steady_clock` with empirical resolution printed at startup. On Windows the effective resolution is ~100 ns, so sub-100 ns calls are rounded to the nearest tick.
-- **Zero allocation**: The `unsynchronized_pool_resource` over a 512 KB stack buffer absorbs all allocation — no `malloc`/`new` on the hot path.
-
-### Sample Output
-
-```
-=== Order Book Latency Benchmark ===
-
-Clock tick period : 1 ns
-Generating 1000000 random inputs... done.
-
-Running 1000000 iterations...
-
-=== Results ===
-mean =    110.5 ns
-std  =    463.3 ns
-p50  =    100.0 ns
-p90  =    200.0 ns
-p99  =    300.0 ns
-p999 =    500.0 ns
-min  =      0.0 ns
-max  = 342200.0 ns
-
-PASS: p99 300.0 ns < 500 ns target
-sink = 728862  (anti-DCE checksum)
-```
-
-### Running it yourself
-=======
 Use Python 3.10+ with development headers and a C++17 compiler. The pybind11 extension compiles the same matcher. PyArrow is optional for CSV-only use.
->>>>>>> bf7f1d6 (Added advanced Exchange Features)
 
 ```bash
 python -m venv .venv
