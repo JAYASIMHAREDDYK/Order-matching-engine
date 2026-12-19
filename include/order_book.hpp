@@ -1,52 +1,61 @@
 #pragma once
-
 #include <cstdint>
-#include <climits>
 #include <list>
 #include <map>
-#include <unordered_map>
 #include <memory_resource>
-
+#include <unordered_map>
+#include <vector>
 enum class Side : uint8_t { BUY, SELL };
 enum class OrderType : uint8_t { LIMIT, MARKET, CANCEL };
-
+enum class TIF : uint8_t { GTC, IOC, FOK };
+enum class STP : uint8_t { Allow, RejectIncoming };
 struct Order {
-    uint64_t  order_id;
-    int64_t   price;      // integer ticks (e.g. cents)
-    int64_t   quantity;
-    Side      side;
-    OrderType type;
-};
-
-struct Trade {
-    uint64_t aggressor_id;
-    uint64_t passive_id;
-    int64_t  price;
-    int64_t  quantity;
-};
-
-struct OrderLocation {
+    uint64_t order_id;
+    int64_t price, quantity;
     Side side;
-    int64_t price;
+    OrderType type;
+    TIF tif = TIF::GTC;
+    bool post_only = false;
+    uint64_t owner = 0;
+};
+struct Trade {
+    uint64_t aggressor_id, passive_id;
+    int64_t price, quantity;
+};
+struct PriceCompare {
+    bool descending;
+    bool operator()(int64_t a, int64_t b) const noexcept { return descending ? a > b : a < b; }
+};
+using PriceLevels = std::pmr::map<int64_t, std::pmr::list<Order>, PriceCompare>;
+struct OrderLocation {
+    PriceLevels::iterator level;
     std::pmr::list<Order>::iterator iter;
 };
-
-// Limit order book with pmr price-level queues and O(1) order lookup.
 struct OrderBook {
     using Queue = std::pmr::list<Order>;
-
-    std::pmr::map<int64_t, Queue, std::greater<int64_t>> bids;
-    std::pmr::map<int64_t, Queue>                        asks;
-    std::pmr::unordered_map<uint64_t, OrderLocation>     order_index;
-
-    // Construct OrderBook with a memory resource (defaults to new_delete_resource)
-    OrderBook(std::pmr::memory_resource* mr = std::pmr::new_delete_resource())
-        : bids(mr), asks(mr), order_index(mr) {}
-
-    [[nodiscard]] int64_t best_bid() const { return bids.empty() ? 0 : bids.begin()->first; }
-    [[nodiscard]] int64_t best_ask() const { return asks.empty() ? INT64_MAX : asks.begin()->first; }
-    [[nodiscard]] int64_t spread()   const { return best_ask() - best_bid(); }
-
-    void clear() { bids.clear(); asks.clear(); order_index.clear(); }
+    PriceLevels bids, asks;
+    std::pmr::unordered_map<uint64_t, OrderLocation> order_index;
+    OrderBook(std::pmr::memory_resource *mr = std::pmr::new_delete_resource())
+        : bids(PriceCompare{true}, mr), asks(PriceCompare{false}, mr), order_index(mr) {}
+    OrderBook(const OrderBook &) = delete;
+    OrderBook &operator=(const OrderBook &) = delete;
+    int64_t best_bid() const { return bids.empty() ? 0 : bids.begin()->first; }
+    int64_t best_ask() const { return asks.empty() ? INT64_MAX : asks.begin()->first; }
+    int64_t spread() const { return best_ask() - best_bid(); }
+    void clear() {
+        order_index.clear();
+        bids.clear();
+        asks.clear();
+    }
+    std::vector<std::pair<int64_t, int64_t>> depth(Side side, size_t limit = 0) const;
 };
-
+// Destroy containers before the resource, then the backing store.
+class BookPool {
+    std::vector<std::byte> storage;
+    std::pmr::monotonic_buffer_resource arena;
+  public:
+    std::pmr::unsynchronized_pool_resource pool;
+    explicit BookPool(size_t bytes)
+        : storage(bytes), arena(storage.data(), bytes, std::pmr::null_memory_resource()),
+          pool(&arena) {}
+};

@@ -1,208 +1,201 @@
-#include "order_book.hpp"
 #include "matching_engine.hpp"
-
+#ifndef BASELINE
+#include "writer.hpp"
+#endif
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
-#include <iomanip>
+#include <cstdlib>
 #include <iostream>
-#include <memory>
 #include <numeric>
 #include <random>
-#include <vector>
-
+#include <thread>
+#ifdef __linux__
+#include <sched.h>
+#endif
 using namespace std;
-
-// Fix #1: Anti-DCE sink — the compiler cannot prove this is unused,
-// so it must keep the match_into() calls that feed it.
-static atomic<int64_t> sink{0};
-
-// Fix #2: Use steady_clock (guaranteed monotonic, usually finer than
-// high_resolution_clock on Windows where the latter can alias system_clock
-// at ~100ns granularity).
-using Clock = chrono::steady_clock;
-
-static double elapsed_ns(Clock::time_point start, Clock::time_point end) {
-    return chrono::duration<double, nano>(end - start).count();
+using Timer = chrono::steady_clock;
+static thread_local uint64_t allocations;
+void *operator new(size_t n) {
+    ++allocations;
+    if (auto p = malloc(max(n, size_t(1))))
+        return p;
+    throw bad_alloc();
 }
-
-// ---------- Pre-generated workload (Fix #3) ----------
-
-struct BenchInput {
-    vector<Order> resting_sells;
-    vector<Order> resting_buys;
-    Order          incoming;
-};
-
-// Generate a pool of varied inputs OUTSIDE the timed region.
-// Uses a fixed seed for reproducibility.
-static vector<BenchInput> generate_inputs(int count) {
-    mt19937 rng(42);
-    uniform_int_distribution<int> num_levels(5, 20);
-    uniform_int_distribution<int> price_jitter(-50, 50);
-    uniform_int_distribution<int64_t> qty_dist(1, 500);
-    uniform_int_distribution<int> side_dist(0, 1);
-
-    vector<BenchInput> pool(count);
-    uint64_t id_counter = 1;
-
-    for (int i = 0; i < count; ++i) {
-        auto& inp = pool[i];
-        int n_sell = num_levels(rng);
-        int n_buy  = num_levels(rng);
-
-        // Generate resting sell orders at varied prices above midpoint
-        inp.resting_sells.reserve(n_sell);
-        for (int j = 0; j < n_sell; ++j) {
-            int64_t price = 10050 + j * 10 + price_jitter(rng);
-            inp.resting_sells.push_back(
-                {id_counter++, price, qty_dist(rng), Side::SELL, OrderType::LIMIT});
-        }
-
-        // Generate resting buy orders at varied prices below midpoint
-        inp.resting_buys.reserve(n_buy);
-        for (int j = 0; j < n_buy; ++j) {
-            int64_t price = 10040 - j * 10 + price_jitter(rng);
-            inp.resting_buys.push_back(
-                {id_counter++, price, qty_dist(rng), Side::BUY, OrderType::LIMIT});
-        }
-
-        // Generate the incoming aggressive order
-        Side s = side_dist(rng) == 0 ? Side::BUY : Side::SELL;
-        int64_t agg_price = (s == Side::BUY)
-                                ? 10050 + price_jitter(rng)   // crosses into asks
-                                : 10040 + price_jitter(rng);  // crosses into bids
-        inp.incoming = {id_counter++, agg_price, qty_dist(rng), s, OrderType::LIMIT};
-    }
-    return pool;
+void operator delete(void *p) noexcept { free(p); }
+void operator delete(void *p, size_t) noexcept { free(p); }
+#ifndef _MSC_VER
+void *operator new(size_t n, align_val_t alignment) {
+    ++allocations;
+    void *p = nullptr;
+    if (!posix_memalign(&p, max(sizeof(void *), size_t(alignment)), max(size_t(1), n)))
+        return p;
+    throw bad_alloc();
 }
-
-// Seed the book from a BenchInput (resting orders only).
-static void seed_book(OrderBook& book, const BenchInput& inp) {
-    book.clear();
-    vector<Trade> unused;
-    for (auto s : inp.resting_sells) {           // copy intentional
-        match_into(s, book, unused);
-    }
-    for (auto b : inp.resting_buys) {            // copy intentional
-        match_into(b, book, unused);
-    }
+void operator delete(void *p, align_val_t) noexcept { free(p); }
+void operator delete(void *p, size_t, align_val_t) noexcept { free(p); }
+#endif
+void pin(int cpu) {
+    if (cpu < 0)
+        return;
+#ifdef __linux__
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (cpu >= CPU_SETSIZE)
+        throw invalid_argument("cpu");
+    CPU_SET(cpu, &set);
+    if (sched_setaffinity(0, sizeof(set), &set))
+        throw runtime_error("affinity");
+#else
+    throw runtime_error("Linux only");
+#endif
 }
-
-int main() {
-    cout << "=== Order Book Latency Benchmark ===" << endl << endl;
-
-    // Fix #2: Print clock resolution so the user can immediately see
-    // whether the platform timer is coarse.
-    {
-        constexpr double tick_ns =
-            Clock::period::num / (double)Clock::period::den * 1e9;
-        cout << "Clock tick period : " << tick_ns << " ns" << endl;
-
-        // Empirical resolution: measure the smallest non-zero delta.
-        double min_delta = 1e18;
-        for (int i = 0; i < 1000; ++i) {
-            auto a = Clock::now();
-            auto b = Clock::now();
-            double d = elapsed_ns(a, b);
-            if (d > 0.0) min_delta = min(min_delta, d);
-        }
-        cout << "Empirical min tick: " << min_delta << " ns" << endl;
-    }
-
-    // PMR arena — same as before, untouched.
-    char stack_buffer[512 * 1024];
-    pmr::monotonic_buffer_resource mem_pool(stack_buffer, sizeof(stack_buffer));
-    pmr::unsynchronized_pool_resource pool(&mem_pool);
-
-    OrderBook book(&pool);
+void report(string name, vector<double> &samples, int batch, uint64_t calls) {
+    sort(samples.begin(), samples.end());
+    cout << name << ',' << 1e9 * samples.size() / accumulate(samples.begin(), samples.end(), 0.)
+         << ',' << batch;
+    for (double p : {.5, .9, .99, .999, 1.})
+        cout << ',' << samples[size_t(ceil(p * samples.size())) - 1];
+    cout << ',' << calls << '\n';
+}
+int main(int argc, char **argv) {
+    auto arg = [&](int i, int d) { return argc > i ? stoi(argv[i]) : d; };
+    int depth = arg(1, 1024), batch = arg(2, 32), runs = arg(3, 1000), seed = arg(4, 42),
+        mix = arg(5, 50), warm = arg(6, 100), cpu = arg(7, -1), worker = arg(8, -1);
+    if (batch < 1 || depth / 4 < batch || depth > 10000000 || runs < 1 || warm < 0 || mix < 0 ||
+        mix > 100)
+        return 2;
+    cerr << "Order bytes " << sizeof(Order) << " location bytes " << sizeof(OrderLocation)
+         << " clock ns " << 1e9 * Timer::period::num / Timer::period::den << '\n';
+    cout << "scenario,orders_s,batch,p50_ns,p90_ns,p99_ns,p999_ns,max_ns,new_calls\n";
+    vector<double> samples(runs);
+    vector<Order> input(batch);
     vector<Trade> trades;
-    trades.reserve(64);
-
-    // Fix #3: Pre-generate varied inputs (outside the timed region).
-    constexpr int ITERS = 1'000'000;
-    cout << "Generating " << ITERS << " random inputs..." << flush;
-    auto inputs = generate_inputs(ITERS);
-    cout << " done." << endl << endl;
-
-    // Warmup — use a subset of the pool so branch predictors/caches see
-    // varied patterns, not just the one best-case path.
-    for (int i = 0; i < 10'000; ++i) {
-        seed_book(book, inputs[i]);
-        Order o = inputs[i].incoming;
-        match_into(o, book, trades);
-        sink.fetch_add(static_cast<int64_t>(trades.size()), memory_order_relaxed);
+    trades.reserve(depth);
+    uint64_t checksum = 0;
+    {
+        OrderBook probe;
+        auto before = allocations;
+        Order o{1, 100, 1, Side::BUY, OrderType::LIMIT};
+        match_into(o, probe, trades);
+        cerr << "cold insertion new calls " << allocations - before << "\n";
     }
-
-    // ---------- Timed loop ----------
-    vector<double> lat(ITERS);
-
-    cout << "Running " << ITERS << " iterations..." << endl << endl;
-    for (int i = 0; i < ITERS; ++i) {
-        seed_book(book, inputs[i]);
-        Order o = inputs[i].incoming;            // copy so match_into can mutate
-
-        auto t0 = Clock::now();
-        match_into(o, book, trades);
-        auto t1 = Clock::now();
-
-        lat[i] = elapsed_ns(t0, t1);
-
-        // Fix #1: Force the compiler to observe the result.
-        sink.fetch_add(static_cast<int64_t>(trades.size()), memory_order_relaxed);
+#ifndef BASELINE
+    Writer<1024> w;
+    atomic<int> done{0};
+    atomic<bool> stop{false};
+    uint64_t worker_calls = 0;
+    thread consumer([&] {
+        pin(worker);
+        while (!stop.load()) {
+            auto before = allocations;
+            if (w.poll()) {
+                worker_calls += allocations - before;
+                done.fetch_add(1, memory_order_release);
+            }
+        }
+    });
+    pin(cpu);
+    for (string name : {"direct_events", "queue"}) {
+        MatchingEngine direct;
+        auto &engine = name == "queue" ? w.engine : direct;
+        uint64_t calls = 0;
+        for (int r = -warm; r < runs; r++) {
+            engine.book.clear();
+            for (int i = 0; i < depth; i++)
+                engine.submit({uint64_t(i), 100, 1, Side::SELL, OrderType::LIMIT});
+            done = 0;
+            worker_calls = 0;
+            auto before = allocations;
+            bool queued = name == "queue";
+            auto start = Timer::now();
+            for (int i = 0; i < batch; i++) {
+                Order o{uint64_t(i + depth), 100, 1, Side::BUY, OrderType::LIMIT};
+                if (queued) {
+                    while (!w.send(o)) {
+                    }
+                } else
+                    direct.submit(o);
+            }
+            if (queued)
+                while (done.load(memory_order_acquire) != batch) {
+                }
+            auto end = Timer::now();
+            if (r >= 0) {
+                samples[r] = chrono::duration<double, nano>(end - start).count() / batch;
+                calls += allocations - before + worker_calls;
+            }
+            if (engine.book.order_index.size() != size_t(depth - batch))
+                abort();
+        }
+        report(name, samples, batch, calls);
     }
-
-    // ---------- Statistics ----------
-    sort(lat.begin(), lat.end());
-
-    auto pct = [&](int p, int d = 100) -> double {
-        return lat[(size_t)ITERS * p / d];
-    };
-
-    // Fix #4: Add mean and stdev.
-    double sum   = accumulate(lat.begin(), lat.end(), 0.0);
-    double mean  = sum / ITERS;
-    double sq_sum = 0.0;
-    for (double v : lat) sq_sum += (v - mean) * (v - mean);
-    double stdev = sqrt(sq_sum / ITERS);
-
-    cout << fixed << setprecision(1);
-    cout << "=== Results ===" << endl;
-    cout << "mean = " << setw(8) << mean  << " ns" << endl;
-    cout << "std  = " << setw(8) << stdev << " ns" << endl;
-    cout << "p50  = " << setw(8) << pct(50)  << " ns" << endl;
-    cout << "p90  = " << setw(8) << pct(90)  << " ns" << endl;
-    cout << "p99  = " << setw(8) << pct(99)  << " ns" << endl;
-    cout << "p999 = " << setw(8) << pct(999, 1000) << " ns" << endl;
-    cout << "min  = " << setw(8) << lat[0]   << " ns" << endl;
-    cout << "max  = " << setw(8) << lat[ITERS - 1] << " ns" << endl;
-
-    // Simple histogram — 10 equal-width buckets
-    cout << endl << "=== Latency Distribution ===" << endl;
-    double range = lat[ITERS - 1] - lat[0];
-    double bucket_w = range / 10.0 + 1.0;
-    int buckets[10] = {};
-    for (double v : lat) {
-        int idx = min(9, (int)((v - lat[0]) / bucket_w));
-        ++buckets[idx];
+    stop = true;
+    consumer.join();
+#else
+    pin(cpu);
+#endif
+    for (string name : {"insert", "cancel", "modify", "single", "multi", "market", "mixed"}) {
+        pmr::unsynchronized_pool_resource pool;
+        OrderBook book(&pool);
+        book.order_index.reserve(depth + batch);
+#ifndef BASELINE
+        MatchingEngine modifiers(STP::Allow, &pool);
+#else
+        if (name == "modify")
+            continue;
+#endif
+        mt19937 rng(seed);
+        uint64_t calls = 0;
+        for (int r = -warm; r < runs; r++) {
+            book.clear();
+#ifndef BASELINE
+            modifiers.book.clear();
+#endif
+            for (int i = 0; i < depth; i++) {
+                Order o{uint64_t(i), name == "single" ? 100 : 100 + i, 2, Side::SELL,
+                        OrderType::LIMIT};
+#ifndef BASELINE
+                if (name == "modify") {
+                    modifiers.submit(o);
+                    continue;
+                }
+#endif
+                match_into(o, book, trades);
+            }
+            for (int i = 0; i < batch; i++) {
+                Order o{uint64_t(depth + i), 100 + depth, 2, Side::BUY, OrderType::LIMIT};
+                if (name == "insert" || (name == "mixed" && int(rng() % 100) >= mix))
+                    o.price = 99 - i % 50;
+                if (name == "cancel")
+                    o = {uint64_t((int64_t(i) * depth) / batch), 0, 0, Side::SELL,
+                         OrderType::CANCEL};
+                if (name == "market")
+                    o.type = OrderType::MARKET;
+                if (name == "multi")
+                    o.quantity = 8;
+                input[i] = o;
+            }
+            auto before = allocations;
+            auto start = Timer::now();
+#ifndef BASELINE
+            if (name == "modify") {
+                for (int i = 0; i < batch; i++)
+                    checksum += modifiers.modify(i, 100 + i, 1).size();
+            } else
+#endif
+                for (auto &o : input) {
+                    match_into(o, book, trades);
+                    checksum += trades.size();
+                }
+            auto end = Timer::now();
+            if (r >= 0) {
+                samples[r] = chrono::duration<double, nano>(end - start).count() / batch;
+                calls += allocations - before;
+            }
+        }
+        report(name, samples, batch, calls);
     }
-    for (int i = 0; i < 10; ++i) {
-        double lo = lat[0] + i * bucket_w;
-        double hi = lo + bucket_w;
-        cout << "[" << setprecision(0) << setw(6) << lo << " - "
-             << setw(6) << hi << " ns]  "
-             << setw(7) << buckets[i] << "  ("
-             << setprecision(1) << 100.0 * buckets[i] / ITERS << "%)" << endl;
-    }
-
-    double p99 = pct(99);
-    cout << endl << (p99 < 500.0 ? "PASS" : "WARN")
-         << ": p99 " << p99 << " ns "
-         << (p99 < 500.0 ? "<" : ">=") << " 500 ns target" << endl;
-
-    // Print sink so DCE cannot remove anything that feeds it.
-    cout << "sink = " << sink.load() << "  (anti-DCE checksum)" << endl;
-
-    return 0;
+    cerr << "checksum " << checksum << '\n';
 }

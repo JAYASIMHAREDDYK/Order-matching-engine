@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68","pybind11>=2.13"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ome-research"
+version = "0.1.0"
+requires-python = ">=3.10"
+
+[project.optional-dependencies]
+parquet = ["pyarrow"]
+test = ["pytest", "pyarrow"]
+plots = ["matplotlib"]
+
+[tool.setuptools]
+package-dir = {"" = "python"}
+packages = ["ome"]

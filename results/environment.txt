@@ -1,0 +1,11 @@
+Linux 7.0.0-48-generic x86_64 GNU/Linux
+model name	: 12th Gen Intel(R) Core(TM) i5-12450H
+g++ (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+CXX_FLAGS = -O3 -march=native -DNDEBUG -std=gnu++17
+1024 32 1000 42 50 100 2 4
+Order bytes 32 location bytes 24 clock ns 1
+cold insertion new calls 4
+checksum 228778
+Order bytes 40 location bytes 16 clock ns 1
+cold insertion new calls 4
+checksum 263978
